@@ -1,0 +1,7 @@
+{
+  "remote_access_enabled": true,
+  "remote_shares": "*",
+  "require_auth": false,
+  "keep_default_admin": true,
+  "note": "他の作業所から資料を見られるように遠隔アクセスを有効化（共有範囲・認証は初期設定のまま）"
+}

@@ -1,0 +1,3 @@
+LAB-DRAWING-SECTION-B
+B-B 断面図の注記（教材用の架空データ）
+- 階高 3,200 mm、スラブ厚 200 mm

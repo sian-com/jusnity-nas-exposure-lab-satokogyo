@@ -1,0 +1,46 @@
+name: jusnity-lab-d69-main
+
+services:
+  nas:
+    build: ./nas
+    init: true
+    environment:
+      LAB_REMOTE_USER: branch_viewer
+      LAB_REMOTE_PASSWORD: lab-branch-view-2026
+    volumes:
+      - ./nas/remote_access.json:/etc/lab_nas/remote_access.json:ro
+    # 設定ミス：NAS 本体の作業所内向けの入口（8080）を、そのまま作業所の外へ転送している
+    ports:
+      - "127.0.0.1:${LAB_DIRECT_PORT:-22021}:8080"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/healthz', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    networks:
+      - site_lan
+
+  # 作業所の中の端末（作業所内からの通常利用の確認用）
+  site_pc:
+    image: python:3.12-slim
+    init: true
+    command: ["python3", "-c", "import time; time.sleep(10**9)"]
+    networks:
+      - site_lan
+
+  edge:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./edge/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      nas:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${LAB_PORT:-22020}:8080"
+    networks:
+      - wan
+      - site_lan
+
+networks:
+  wan:
+  site_lan:
