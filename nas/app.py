@@ -14,8 +14,10 @@ import hmac
 import json
 import os
 import re
+import socket
 import sys
 import threading
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -40,7 +42,7 @@ CONFIG = load_config()
 
 def accounts() -> dict:
     acc = {}
-    if CONFIG.get("keep_default_admin", True):
+    if CONFIG.get("keep_default_admin", False):
         acc[DEFAULT_ADMIN[0]] = DEFAULT_ADMIN[1]
     user = os.environ.get("LAB_REMOTE_USER", "")
     password = os.environ.get("LAB_REMOTE_PASSWORD", "")
@@ -96,7 +98,8 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in (headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def send_text(self, status: int, text: str, ctype: str = "text/plain; charset=utf-8"):
         body = text.encode("utf-8")
@@ -104,7 +107,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def serve_path(self, share: str, target: str):
         if os.path.isdir(target):
@@ -124,6 +128,23 @@ class Handler(BaseHTTPRequestHandler):
             return self.handle_lan(path)
         return self.handle_remote(path)
 
+    def handle_unsupported_method(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if self.server.zone == "remote" and (path == "/remote" or path.startswith("/remote/")):
+            header = self.headers.get("Authorization", "")
+            audit({
+                "client": self.headers.get("X-Forwarded-For") or self.client_address[0],
+                "user": claimed_user(header),
+                "method": self.command[:16],
+                "path": self.path[:512],
+                "share": None,
+                "decision": "denied_method_not_allowed",
+                "status": 405,
+            })
+        return self.send_json(405, {"detail": "method_not_allowed"}, {"Allow": "GET"})
+
+    do_HEAD = do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = handle_unsupported_method
+
     # ---- 作業所の中（lan ゾーン） ----
     def handle_lan(self, path: str):
         if path in ("/admin", "/admin/"):
@@ -138,9 +159,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {"marker": ADMIN_MARKER, "remote_access": CONFIG, "accounts": sorted(accounts())})
         if path.startswith("/lan/"):
             share, _, rest = path[len("/lan/"):].partition("/")
+            decoded = urllib.parse.unquote(rest)
+            if not share or "\x00" in share or "\x00" in decoded:
+                return self.send_json(404, {"detail": "not_found"})
             base = os.path.realpath(os.path.join(VOLUME, share))
-            target = os.path.realpath(os.path.join(base, urllib.parse.unquote(rest)))
-            if not share or not os.path.isdir(base) or (target != base and not target.startswith(base + os.sep)):
+            target = os.path.realpath(os.path.join(base, decoded))
+            if not os.path.isdir(base) or (target != base and not target.startswith(base + os.sep)):
                 return self.send_json(404, {"detail": "not_found"})
             return self.serve_path(share, target)
         return self.send_json(404, {"detail": "not_found"})
@@ -184,11 +208,12 @@ class Handler(BaseHTTPRequestHandler):
             return finish(403, "denied_share_not_published", {"detail": "share_not_published"})
 
         decoded = urllib.parse.unquote(rest)
+        norm = decoded.replace("\\", "/")
+        if "\x00" in decoded or ".." in norm.split("/") or norm.startswith("/"):
+            return finish(403, "denied_path_outside_share", {"detail": "path_outside_share"})
         base = os.path.realpath(os.path.join(VOLUME, share))
-        segments = decoded.replace("\\", "/").split("/")
         target = os.path.realpath(os.path.join(base, decoded))
-        if ("\x00" in decoded or ".." in segments or decoded.startswith("/")
-                or (target != base and not target.startswith(base + os.sep))):
+        if target != base and not target.startswith(base + os.sep):
             return finish(403, "denied_path_outside_share", {"detail": "path_outside_share"})
 
         if os.path.isdir(target):
@@ -201,8 +226,21 @@ class Handler(BaseHTTPRequestHandler):
         return finish(404, "not_found", {"detail": "not_found"})
 
 
-def serve(port: int, zone: str) -> ThreadingHTTPServer:
-    srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+def resolve_bind_host(spec: str) -> str:
+    if not spec or spec in ("0.0.0.0", "127.0.0.1"):
+        return spec or "0.0.0.0"
+    last_err = None
+    for _ in range(20):
+        try:
+            return socket.gethostbyname(spec)
+        except OSError as e:
+            last_err = e
+            time.sleep(0.25)
+    raise RuntimeError(f"failed to resolve bind host {spec!r}: {last_err}")
+
+
+def serve(host: str, port: int, zone: str) -> ThreadingHTTPServer:
+    srv = ThreadingHTTPServer((host, port), Handler)
     srv.zone = zone
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv
@@ -212,9 +250,13 @@ def main() -> int:
     # 記録先が書けないまま遠隔共有を開かない（起動時に作成・確認する）
     with open(AUDIT_PATH, "a", encoding="utf-8"):
         pass
-    serve(8080, "lan")
-    serve(8081, "remote")
-    print(f"{SERVICE} ({VARIANT}) listening on 8080(lan) / 8081(remote)", flush=True)
+    lan_host = resolve_bind_host(os.environ.get("LAB_LAN_BIND_HOST", "0.0.0.0"))
+    remote_host = resolve_bind_host(os.environ.get("LAB_REMOTE_BIND_HOST", "0.0.0.0"))
+    serve(lan_host, 8080, "lan")
+    serve(remote_host, 8081, "remote")
+    if remote_host not in ("0.0.0.0", "127.0.0.1"):
+        serve("127.0.0.1", 8081, "remote")
+    print(f"{SERVICE} ({VARIANT}) listening on {lan_host}:8080(lan) / {remote_host}:8081(remote)", flush=True)
     threading.Event().wait()
     return 0
 

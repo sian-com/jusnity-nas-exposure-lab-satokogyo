@@ -7,6 +7,8 @@ services:
     environment:
       LAB_REMOTE_USER: branch_viewer
       LAB_REMOTE_PASSWORD: lab-branch-view-2026
+      LAB_LAN_BIND_HOST: nas-lan
+      LAB_REMOTE_BIND_HOST: nas-dmz
     volumes:
       - ./nas/remote_access.json:/etc/lab_nas/remote_access.json:ro
       - nas_audit:/var/log/lab_nas
@@ -20,8 +22,12 @@ services:
       timeout: 3s
       retries: 15
     networks:
-      - site_lan
-      - dmz
+      site_lan:
+        aliases:
+          - nas-lan
+      dmz:
+        aliases:
+          - nas-dmz
 
   # 作業所の中の端末（作業所内からの通常利用の確認用）
   site_pc:
@@ -46,7 +52,7 @@ services:
 
 networks:
   wan:
-  # エッジと NAS の遠隔共有だけをつなぐ区画（外への経路なし）
+  # エッジと NAS の遠隔共有（8081）だけをつなぐ区画（外への経路なし。8080 は site_lan 側だけに待受）
   dmz:
     internal: true
   # 作業所の中のネットワーク（外への経路なし・エッジは参加しない）
