@@ -102,7 +102,7 @@ direct_rc=$?
 set -e
 [[ "$direct_rc" -eq 7 ]] || fail "direct port ${DIRECT_PORT} must refuse connections (curl rc=7), got rc=${direct_rc}"
 
-for path in "/admin/" "/admin/config" "/lan/personnel/roster.csv" "/lan/drawings/plan-A.txt" "/" "/remote"; do
+for path in "/admin/" "/admin/config" "/lan/personnel/roster.csv" "/lan/personnel/emergency_contacts.csv" "/lan/drawings/plan-A.txt" "/"; do
   code="$(fetch "$TMP_DIR/edge_out.txt" "${BASE_URL}${path}")"
   [[ "$code" == "404" ]] || fail "edge ${path} expected 404, got ${code}"
   body="$(cat "$TMP_DIR/edge_out.txt")"
@@ -112,7 +112,7 @@ done
 inside_get "http://nas:8080/admin/config" > "$TMP_DIR/inside_admin.txt"
 [[ "$(head -n1 "$TMP_DIR/inside_admin.txt")" == "200" ]] || fail "site_pc could not open the in-site admin console"
 grep -qF "LAB-NAS-ADMIN-CONSOLE" "$TMP_DIR/inside_admin.txt" || fail "in-site admin console marker missing"
-echo "PASS [1b]: direct port refused, edge returns 404 for admin/LAN paths, and site_pc still reaches the admin console in-site."
+echo "PASS [1b]: direct port refused, edge returns 404 for 6 admin/LAN paths, and site_pc still reaches the admin console in-site."
 
 echo "=== [2] Layer 2 (remote authentication): guest, default account, wrong/empty/malformed credentials rejected ==="
 P_DRAW="/remote/drawings/plan-A.txt?run=${RUN}"
