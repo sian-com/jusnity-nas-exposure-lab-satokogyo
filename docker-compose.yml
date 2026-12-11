@@ -1,4 +1,4 @@
-name: jusnity-lab-d69-main
+name: jusnity-lab-d69-solution
 
 services:
   nas:
@@ -9,9 +9,11 @@ services:
       LAB_REMOTE_PASSWORD: lab-branch-view-2026
     volumes:
       - ./nas/remote_access.json:/etc/lab_nas/remote_access.json:ro
-    # 設定ミス：NAS 本体の作業所内向けの入口（8080）を、そのまま作業所の外へ転送している
-    ports:
-      - "127.0.0.1:${LAB_DIRECT_PORT:-22021}:8080"
+      - nas_audit:/var/log/lab_nas
+    # 直通ポートは置かない。作業所の外からはエッジの /remote/ だけを通る
+    expose:
+      - "8080"
+      - "8081"
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/healthz', timeout=2)"]
       interval: 2s
@@ -19,6 +21,7 @@ services:
       retries: 15
     networks:
       - site_lan
+      - dmz
 
   # 作業所の中の端末（作業所内からの通常利用の確認用）
   site_pc:
@@ -39,8 +42,16 @@ services:
       - "127.0.0.1:${LAB_PORT:-22020}:8080"
     networks:
       - wan
-      - site_lan
+      - dmz
 
 networks:
   wan:
+  # エッジと NAS の遠隔共有だけをつなぐ区画（外への経路なし）
+  dmz:
+    internal: true
+  # 作業所の中のネットワーク（外への経路なし・エッジは参加しない）
   site_lan:
+    internal: true
+
+volumes:
+  nas_audit:

@@ -1,7 +1,7 @@
 {
   "remote_access_enabled": true,
-  "remote_shares": "*",
-  "require_auth": false,
-  "keep_default_admin": true,
-  "note": "他の作業所から資料を見られるように遠隔アクセスを有効化（共有範囲・認証は初期設定のまま）"
+  "remote_shares": ["drawings"],
+  "require_auth": true,
+  "keep_default_admin": false,
+  "note": "他の作業所に見せるのは drawings 共有だけ。閲覧用アカウントの認証を必須にし、初期アカウントは無効化"
 }

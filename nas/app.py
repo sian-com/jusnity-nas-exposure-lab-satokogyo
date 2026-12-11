@@ -4,24 +4,30 @@
 - 8080 番（lan ゾーン）：作業所の中で使う想定の入口。管理画面 /admin/ と LAN 共有 /lan/<共有名>/ を提供する。
 - 8081 番（remote ゾーン）：別の作業所から資料を見るための遠隔共有 /remote/<共有名>/ を提供する。
 
-main ブランチは「他の作業所から資料を見たい」という要件に、NAS 全体を外へ開く設定で応えた状態を再現する。
+solution ブランチ：遠隔共有は認証必須・公開共有の許可リスト・共有の外への移動の拒否・許可/拒否の記録を行う。
+作業所の外からの入口の絞り込み（直通ポート閉鎖・ネットワーク分離・エッジの転送範囲）は docker-compose.yml と edge/nginx.conf で行う。
 """
 import base64
 import binascii
+import datetime
 import hmac
 import json
 import os
+import re
 import sys
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SERVICE = "jusnity-site-nas-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 VOLUME = "/srv/volume1"
 CONFIG_PATH = os.environ.get("LAB_NAS_CONFIG", "/etc/lab_nas/remote_access.json")
 ADMIN_MARKER = "LAB-NAS-ADMIN-CONSOLE"
-DEFAULT_ADMIN = ("admin", "admin")  # 出荷時の初期アカウント（教材用）
+DEFAULT_ADMIN = ("admin", "admin")  # 出荷時の初期アカウント（教材用）。solution では設定で無効化する
+AUDIT_PATH = os.environ.get("LAB_AUDIT_LOG", "/var/log/lab_nas/remote_access.jsonl")
+_AUDIT_LOCK = threading.Lock()
+_SAFE_USER = re.compile(r"^[A-Za-z0-9_.@-]{1,64}$")
 
 
 def load_config() -> dict:
@@ -57,11 +63,28 @@ def parse_basic(header: str):
     return user, password
 
 
+def claimed_user(header: str):
+    """記録用の利用者名（パスワードは返さない）。記録に向かない文字列は "<invalid>" にする。"""
+    user, _ = parse_basic(header)
+    if user is None:
+        return None
+    return user if _SAFE_USER.match(user) else "<invalid>"
+
+
+def audit(entry: dict) -> None:
+    """遠隔アクセスの許可・拒否を JSON Lines で追記する。パスワード・Authorization・本文は書かない。"""
+    entry = {"ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds"), **entry}
+    line = json.dumps(entry, ensure_ascii=False) + "\n"
+    with _AUDIT_LOCK:
+        with open(AUDIT_PATH, "a", encoding="utf-8") as f:
+            f.write(line)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "lab-nas"
     sys_version = ""
 
-    # main：遠隔アクセスを含め、誰が何を取りに来たかを一切記録しない
+    # 標準の stderr アクセスログは使わない（遠隔アクセスは audit() で JSON Lines に記録する）
     def log_message(self, fmt, *args):
         return
 
@@ -127,27 +150,55 @@ class Handler(BaseHTTPRequestHandler):
         if not CONFIG.get("remote_access_enabled", False) or not (path == "/remote" or path.startswith("/remote/")):
             return self.send_json(404, {"detail": "not_found"})
 
-        user, password = parse_basic(self.headers.get("Authorization", ""))
+        header = self.headers.get("Authorization", "")
+        record = {
+            "client": self.headers.get("X-Forwarded-For") or self.client_address[0],
+            "user": claimed_user(header),
+            "method": self.command,
+            "path": self.path[:512],
+            "share": None,
+        }
+
+        def finish(status: int, decision: str, obj, headers=None):
+            audit({**record, "decision": decision, "status": status})
+            return self.send_json(status, obj, headers)
+
+        user, password = parse_basic(header)
         acc = accounts()
-        authed = user is not None and user in acc and hmac.compare_digest(acc[user], password or "")
-        if CONFIG.get("require_auth", False) and not authed:
-            return self.send_json(401, {"detail": "authentication_required"}, {"WWW-Authenticate": 'Basic realm="lab-nas-remote"'})
+        authed = user is not None and user in acc and hmac.compare_digest(acc[user].encode("utf-8"), (password or "").encode("utf-8"))
+        if CONFIG.get("require_auth", True) and not authed:
+            return finish(401, "denied_unauthenticated", {"detail": "authentication_required"},
+                          {"WWW-Authenticate": 'Basic realm="lab-nas-remote"'})
 
         shares = CONFIG.get("remote_shares", [])
+        if not isinstance(shares, list):
+            shares = []  # "*" など許可リストでない設定は公開なしとして扱う
         rel = path[len("/remote"):].lstrip("/")
         if not rel:
-            if shares == "*":
-                listed = sorted(d for d in os.listdir(VOLUME) if os.path.isdir(os.path.join(VOLUME, d)))
-            else:
-                listed = sorted(s for s in shares if os.path.isdir(os.path.join(VOLUME, s)))
-            return self.send_json(200, {"shares": listed})
+            listed = sorted(s for s in shares if os.path.isdir(os.path.join(VOLUME, s)))
+            return finish(200, "allowed", {"shares": listed})
 
         share, _, rest = rel.partition("/")
-        if shares != "*" and share not in shares:
-            return self.send_json(403, {"detail": "share_not_published"})
-        # 共有名とパスをそのまま連結しているので、".." や絶対パスで共有の外へ出られる
-        target = os.path.join(VOLUME, share, urllib.parse.unquote(rest))
-        return self.serve_path(share, target)
+        record["share"] = share[:64]
+        if share not in shares:
+            return finish(403, "denied_share_not_published", {"detail": "share_not_published"})
+
+        decoded = urllib.parse.unquote(rest)
+        base = os.path.realpath(os.path.join(VOLUME, share))
+        segments = decoded.replace("\\", "/").split("/")
+        target = os.path.realpath(os.path.join(base, decoded))
+        if ("\x00" in decoded or ".." in segments or decoded.startswith("/")
+                or (target != base and not target.startswith(base + os.sep))):
+            return finish(403, "denied_path_outside_share", {"detail": "path_outside_share"})
+
+        if os.path.isdir(target):
+            audit({**record, "decision": "allowed", "status": 200})
+            return self.send_json(200, {"share": share, "entries": sorted(os.listdir(target))})
+        if os.path.isfile(target):
+            audit({**record, "decision": "allowed", "status": 200})
+            with open(target, encoding="utf-8") as f:
+                return self.send_text(200, f.read())
+        return finish(404, "not_found", {"detail": "not_found"})
 
 
 def serve(port: int, zone: str) -> ThreadingHTTPServer:
@@ -158,6 +209,9 @@ def serve(port: int, zone: str) -> ThreadingHTTPServer:
 
 
 def main() -> int:
+    # 記録先が書けないまま遠隔共有を開かない（起動時に作成・確認する）
+    with open(AUDIT_PATH, "a", encoding="utf-8"):
+        pass
     serve(8080, "lan")
     serve(8081, "remote")
     print(f"{SERVICE} ({VARIANT}) listening on 8080(lan) / 8081(remote)", flush=True)

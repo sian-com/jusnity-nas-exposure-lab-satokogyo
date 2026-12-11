@@ -88,6 +88,17 @@ docker compose up -d --build
 docker compose down -v
 ```
 
+## `solution` ブランチの修正内容
+
+| 層 | 変更したファイル | 修正内容 | 検証（`scripts/verify_fixed.sh`） |
+|---|---|---|---|
+| 1. 構成層（外部公開範囲） | `docker-compose.yml`、`edge/nginx.conf` | NAS の直通ポートを削除。`site_lan`・`dmz` を `internal` にし、エッジは作業所のネットワークに入れない。エッジは `/remote/` と `/healthz` だけを転送し、それ以外は `404` | 直通ポートが接続拒否、エッジの公開が `127.0.0.1:22020` だけ、管理画面・LAN 共有の6経路が `404`、作業所内の `site_pc` からは管理画面が開ける |
+| 2. 認証層 | `nas/remote_access.json` | `require_auth: true`、初期アカウントを無効化（`keep_default_admin: false`） | 未認証・`admin:admin`・誤パスワード・空パスワード・形式不正・Bearer の6通りが `401`、`branch_viewer` だけ `200` |
+| 3. 共有範囲層 | `nas/remote_access.json`、`nas/app.py` | 遠隔共有を `["drawings"]` の許可リストにし、`..`・エンコードした `..`・絶対パス・共有の外を指す実パスを `403` で拒否 | 一覧が `drawings` だけ、名簿への6経路が `403`、存在しないファイルが `404`、作業所内からは名簿を読める |
+| 4. 記録層 | `nas/app.py`、`docker-compose.yml` | 遠隔共有へのアクセスを `/var/log/lab_nas/remote_access.jsonl`（名前付きボリューム）に1行ずつ記録（時刻・接続元・利用者名・パス・共有名・判定・ステータス）。パスワードと本文は書かない | 検証中の16リクエストが順序どおり1対1で記録され、パスワード・資格情報・ファイルの中身が含まれない |
+
+`main` の `scripts/reproduce.sh` を `solution` の構成に当てると、[1] の直通ポートで失敗します（攻撃が成立しないため）。
+
 ## 関連リンク（Jusnity）
 
 - 解説記事：[NAS の外部公開設定とは｜佐藤工業の作業所 NAS の事例と Docker 公開ラボ（Jusnity）](https://jusnity.shian.space/blog/nas-exposure-lab-satokogyo/)
